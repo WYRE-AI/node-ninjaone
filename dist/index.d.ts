@@ -4,7 +4,7 @@
 /**
  * NinjaOne regional endpoints
  */
-type NinjaOneRegion = 'us' | 'eu' | 'oc' | 'ca' | 'us2' | 'fed';
+type NinjaOneRegion = 'us' | 'eu' | 'oc' | 'ca' | 'us2' | 'fed' | 'jp';
 /**
  * Regional base URLs
  */
@@ -178,6 +178,15 @@ interface RequestOptions {
     params?: Record<string, string | number | boolean | undefined>;
     /** Skip authentication (for token endpoint) */
     skipAuth?: boolean;
+    /**
+     * Whether this request is safe to replay automatically on a 5xx
+     * response. Defaults to `true` to preserve existing retry behavior for
+     * every other call site. Set to `false` for a write whose side effect
+     * is not safely repeatable (e.g. triggering script/action execution on
+     * a device) -- a 5xx can mean the API queued the action before the
+     * response itself failed, and retrying would replay it.
+     */
+    idempotent?: boolean;
 }
 /**
  * HTTP client for making authenticated requests to the NinjaOne API
@@ -409,6 +418,14 @@ declare class OrganizationsResource {
      * Delete an organization
      */
     delete(id: number): Promise<void>;
+    /**
+     * Get organization custom fields
+     */
+    getCustomFields(id: number): Promise<Record<string, unknown>>;
+    /**
+     * Update organization custom fields
+     */
+    updateCustomFields(id: number, fields: Record<string, unknown>): Promise<void>;
     /**
      * Get organization locations
      */
@@ -1048,8 +1065,7 @@ interface TicketListParams {
      * Board ID to query (required). Board IDs are tenant-specific — board 1 is
      * NOT guaranteed to be the "All Tickets" board, and querying the wrong board
      * silently returns the wrong tickets. Call `listBoards()` to discover the
-     * board IDs for the current tenant; on tenants where that endpoint returns
-     * 404, read the ID from the board link's URL in the NinjaOne web UI.
+     * board IDs for the current tenant.
      */
     boardId: number;
     /** Number of results per page (default: 50) */
@@ -1183,6 +1199,62 @@ interface TicketAttachment {
     uploadTime?: number;
 }
 /**
+ * A single condition inside a ticket board's `any` or `all` group.
+ *
+ * Shape from NinjaOne Public API v2 `getBoards`.
+ */
+interface TicketBoardCondition {
+    /** Ticket field the condition applies to */
+    field?: string;
+    /** Comparison operator */
+    operator?: string;
+    /** Comparison value */
+    value?: string;
+    /** Extra operator parameters */
+    params?: TicketBoardConditionParams;
+}
+/**
+ * Extra parameters on a ticket board condition
+ */
+interface TicketBoardConditionParams {
+    /** Whether the condition repeats */
+    repeat?: boolean;
+    /** Parameter value */
+    value?: string;
+}
+/**
+ * Board filter conditions (`any` matches one; `all` matches every condition)
+ */
+interface TicketBoardConditions {
+    /** Conditions combined with OR */
+    any?: TicketBoardCondition[];
+    /** Conditions combined with AND */
+    all?: TicketBoardCondition[];
+}
+/**
+ * Ticket board returned by GET /api/v2/ticketing/trigger/boards.
+ */
+interface TicketBoard extends TimestampFields {
+    /** Board ID (tenant-specific; pass to `tickets.list`) */
+    id: number;
+    /** Board UID */
+    uid?: string;
+    /** Board name */
+    name: string;
+    /** Board description */
+    description?: string;
+    /** Filter conditions that define the board */
+    conditions?: TicketBoardConditions;
+    /** Whether this is a system board */
+    system?: boolean;
+    /** Column identifiers shown on the board */
+    columns?: string[];
+    /** Sort configuration */
+    sortBy?: Array<Record<string, Record<string, unknown>>>;
+    /** Number of tickets currently on the board */
+    ticketCount?: number;
+}
+/**
  * Ticket form definition
  */
 interface TicketForm {
@@ -1273,12 +1345,12 @@ declare class TicketsResource {
     /**
      * List available ticket boards.
      *
-     * Note: some tenants return 404 from this endpoint
-     * (GET /api/v2/ticketing/trigger/board), leaving no API path to discover
-     * board IDs — in that case, read the ID from the board link's URL in the
-     * NinjaOne web UI.
+     * NinjaOne Public API v2 documents this as GET /v2/ticketing/trigger/boards
+     * (`getBoards`). The singular `/trigger/board` path is only used by
+     * POST /v2/ticketing/trigger/board/{boardId}/run. Board IDs are
+     * tenant-specific; pass a returned `id` to `list()`.
      */
-    listBoards(): Promise<unknown[]>;
+    listBoards(): Promise<TicketBoard[]>;
     /**
      * List available ticket forms
      */
@@ -1404,6 +1476,129 @@ declare class WebhooksResource {
 }
 
 /**
+ * Scripting types for NinjaOne
+ *
+ * Shapes verified against the NinjaOne public OpenAPI spec (operationId
+ * requestScriptingOptions / runScriptOnDevice) rather than assumed from
+ * generic API docs.
+ */
+/**
+ * Whether an entry is a user-authored script (SCRIPT, identified by
+ * integer `id`) or a built-in action (ACTION, identified by uuid `uid`).
+ */
+type ScriptEntryType = 'ACTION' | 'SCRIPT';
+/**
+ * A credential type usable as the `runAs` role for a script/action.
+ */
+type ScriptCredentialType = 'SNMPV12C' | 'SNMPV3' | 'TELNET_SSH' | 'NETWORK_LOCATION' | 'ENCRYPTION_KEY' | 'BASIC';
+/**
+ * A scripting category (grouping for scripts/actions in the library).
+ */
+interface ScriptCategory {
+    id: number;
+    name: string;
+    internal?: boolean;
+}
+/**
+ * A single script or built-in action available on a device.
+ */
+interface ScriptOption {
+    type: ScriptEntryType;
+    /** Custom script identifier -- present when type is SCRIPT */
+    id?: number;
+    /** Built-in action identifier -- present when type is ACTION */
+    uid?: string;
+    name?: string;
+    language?: string;
+    description?: string;
+    architecture?: string[];
+    categoryId?: number;
+}
+/**
+ * A credential role/identifier eligible as `runAs` for a script/action.
+ */
+interface ScriptCredential {
+    id: number;
+    name: string;
+    type: ScriptCredentialType;
+}
+/**
+ * Response of GET /api/v2/device/{id}/scripting/options.
+ */
+interface DeviceScriptingOptions {
+    categories: ScriptCategory[];
+    scripts: ScriptOption[];
+    credentials: {
+        roles: string[];
+        credentials: ScriptCredential[];
+    };
+}
+/**
+ * Params accepted by scripts.listOptions.
+ */
+interface ScriptingOptionsParams {
+    /** Language for localized script/action names and descriptions */
+    lang?: string;
+}
+/**
+ * Request body of POST /api/v2/device/{id}/script/run.
+ *
+ * Exactly one of `id` (SCRIPT) or `uid` (ACTION) is required, matching
+ * `type`. Neither this type nor `run()` validates that pairing -- `data`
+ * is forwarded to the API as-is, and a mismatch surfaces as a 400 from
+ * NinjaOne's live endpoint rather than failing locally. Callers that need
+ * to fail closed before reaching the API (e.g. ninjaone-mcp's
+ * `scripts_run` tool) must validate the pairing themselves first.
+ */
+interface RunScriptRequest {
+    type: ScriptEntryType;
+    /** Required when type is SCRIPT */
+    id?: number;
+    /** Required when type is ACTION */
+    uid?: string;
+    /** Parameters passed to the script/action, as a single string */
+    parameters?: string;
+    /** Credential role/identifier to run as */
+    runAs?: string;
+}
+
+/**
+ * Scripting resource operations
+ *
+ * Both endpoints are device-scoped in the NinjaOne API (there is no
+ * org-wide script listing); see operationIds requestScriptingOptions /
+ * runScriptOnDevice in the public OpenAPI spec.
+ *
+ * run() requires the "control" OAuth scope in addition to monitoring +
+ * management -- that scope is not requested by default (see
+ * ResolvedConfig.scopes in config.ts) and must be opted into by the
+ * caller's NinjaOne OAuth application.
+ */
+
+declare class ScriptsResource {
+    private readonly httpClient;
+    constructor(httpClient: HttpClient);
+    /**
+     * List scripts and built-in actions available to run on a device,
+     * plus the credential roles eligible as `runAs`. Requires only the
+     * "monitoring" scope.
+     */
+    listOptions(deviceId: number, params?: ScriptingOptionsParams): Promise<DeviceScriptingOptions>;
+    /**
+     * Run a script or built-in action on a device. Requires "management"
+     * + "control" scopes. The API returns 204 with no body -- poll
+     * devices.getActivities(deviceId) for the run's result, there is no
+     * separate run-status endpoint.
+     *
+     * `idempotent: false` -- a 5xx here does not prove NinjaOne never
+     * queued the run; HttpClient's default retry-on-5xx would otherwise
+     * replay this POST and risk executing the script/action twice on a
+     * live customer device.
+     */
+    run(deviceId: number, data: RunScriptRequest): Promise<void>;
+}
+
+/**
  * Main NinjaOne Client
  */
 
@@ -1415,7 +1610,7 @@ declare class WebhooksResource {
  * const client = new NinjaOneClient({
  *   clientId: process.env.NINJAONE_CLIENT_ID!,
  *   clientSecret: process.env.NINJAONE_CLIENT_SECRET!,
- *   region: 'us', // or 'eu', 'oc', 'ca', 'us2', 'fed'
+ *   region: 'us', // or 'eu', 'oc', 'ca', 'us2', 'fed', 'jp'
  * });
  *
  * // List organizations
@@ -1450,6 +1645,8 @@ declare class NinjaOneClient {
     readonly tickets: TicketsResource;
     /** Webhook operations */
     readonly webhooks: WebhooksResource;
+    /** Scripting operations -- run() requires the "control" OAuth scope */
+    readonly scripts: ScriptsResource;
     constructor(config: NinjaOneConfig);
     /**
      * Get the current configuration
@@ -1541,4 +1738,4 @@ declare class NinjaOneServerError extends NinjaOneError {
     constructor(message: string, statusCode?: number, response?: unknown);
 }
 
-export { type Alert, type AlertActionResult, type AlertListParams, type AlertListResponse, type AlertSeverity, type AlertSourceType, type AlertStatus, type BaseEntity, type BaseListParams, type CustomField, DEFAULT_RATE_LIMIT_CONFIG, type Device, type DeviceActivity, type DeviceActivityListResponse, type DeviceActivityType, type DeviceDisk, type DeviceInventory, type DeviceLastUser, type DeviceListParams, type DeviceListResponse, type DeviceMemory, type DeviceNetworkInterface, type DeviceNodeClass, type DeviceOS, type DeviceProcessor, type DeviceService, type DeviceSoftware, type DeviceStatus, type DeviceSystem, type DeviceUpdateData, type Location, NinjaOneAuthenticationError, NinjaOneBadRequestError, NinjaOneClient, type NinjaOneConfig, NinjaOneError, NinjaOneForbiddenError, NinjaOneNotFoundError, NinjaOneRateLimitError, type NinjaOneRegion, type NinjaOneScope, NinjaOneServerError, NinjaOneValidationError, type Organization, type OrganizationCreateData, type OrganizationDetailed, type OrganizationListParams, type OrganizationListResponse, type OrganizationUpdateData, type PaginatedResponse, REGION_URLS, type RateLimitConfig, type Ticket, type TicketAttachment, type TicketComment, type TicketCommentCreateData, type TicketCreateData, type TicketForm, type TicketFormField, type TicketListParams, type TicketListResponse, type TicketPriority, type TicketStatus, type TicketType, type TicketUpdateData, type TimestampFields, type Webhook, type WebhookActivityType, type WebhookCreateData, type WebhookListResponse, type WebhookPayload, type WebhookUpdateData };
+export { type Alert, type AlertActionResult, type AlertListParams, type AlertListResponse, type AlertSeverity, type AlertSourceType, type AlertStatus, type BaseEntity, type BaseListParams, type CustomField, DEFAULT_RATE_LIMIT_CONFIG, type Device, type DeviceActivity, type DeviceActivityListResponse, type DeviceActivityType, type DeviceDisk, type DeviceInventory, type DeviceLastUser, type DeviceListParams, type DeviceListResponse, type DeviceMemory, type DeviceNetworkInterface, type DeviceNodeClass, type DeviceOS, type DeviceProcessor, type DeviceScriptingOptions, type DeviceService, type DeviceSoftware, type DeviceStatus, type DeviceSystem, type DeviceUpdateData, type Location, NinjaOneAuthenticationError, NinjaOneBadRequestError, NinjaOneClient, type NinjaOneConfig, NinjaOneError, NinjaOneForbiddenError, NinjaOneNotFoundError, NinjaOneRateLimitError, type NinjaOneRegion, type NinjaOneScope, NinjaOneServerError, NinjaOneValidationError, type Organization, type OrganizationCreateData, type OrganizationDetailed, type OrganizationListParams, type OrganizationListResponse, type OrganizationUpdateData, type PaginatedResponse, REGION_URLS, type RateLimitConfig, type RunScriptRequest, type ScriptCategory, type ScriptCredential, type ScriptCredentialType, type ScriptEntryType, type ScriptOption, type ScriptingOptionsParams, type Ticket, type TicketAttachment, type TicketBoard, type TicketBoardCondition, type TicketBoardConditionParams, type TicketBoardConditions, type TicketComment, type TicketCommentCreateData, type TicketCreateData, type TicketForm, type TicketFormField, type TicketListParams, type TicketListResponse, type TicketPriority, type TicketStatus, type TicketType, type TicketUpdateData, type TimestampFields, type Webhook, type WebhookActivityType, type WebhookCreateData, type WebhookListResponse, type WebhookPayload, type WebhookUpdateData };
