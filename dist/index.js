@@ -5,7 +5,8 @@ var REGION_URLS = {
   oc: "https://oc.ninjarmm.com",
   ca: "https://ca.ninjarmm.com",
   us2: "https://us2.ninjarmm.com",
-  fed: "https://fed.ninjarmm.com"
+  fed: "https://fed.ninjarmm.com",
+  jp: "https://jp.ninjarmm.com"
 };
 var DEFAULT_RATE_LIMIT_CONFIG = {
   enabled: true,
@@ -25,7 +26,7 @@ function resolveConfig(config) {
     const region = config.region ?? "us";
     const regionUrl = REGION_URLS[region];
     if (!regionUrl) {
-      throw new Error(`Invalid region: ${region}. Valid regions are: us, eu, oc, ca, us2, fed`);
+      throw new Error(`Invalid region: ${region}. Valid regions are: us, eu, oc, ca, us2, fed, jp`);
     }
     baseUrl = regionUrl;
   }
@@ -175,7 +176,7 @@ var AuthManager = class {
    * Perform the actual token acquisition using Client Credentials flow
    */
   async doAcquireToken() {
-    const tokenUrl = `${this.config.baseUrl}/oauth/token`;
+    const tokenUrl = `${this.config.baseUrl}/ws/oauth/token`;
     const bodyParams = new URLSearchParams({
       grant_type: "client_credentials",
       client_id: this.config.clientId,
@@ -239,7 +240,7 @@ var HttpClient = class {
    * Make an authenticated request to the API
    */
   async request(path, options = {}) {
-    const { method = "GET", body, params, skipAuth = false } = options;
+    const { method = "GET", body, params, skipAuth = false, idempotent = true } = options;
     let url = `${this.config.baseUrl}${path}`;
     if (params) {
       const searchParams = new URLSearchParams();
@@ -253,7 +254,7 @@ var HttpClient = class {
         url += `?${queryString}`;
       }
     }
-    return this.executeRequest(url, method, body, skipAuth);
+    return this.executeRequest(url, method, body, skipAuth, 0, false, idempotent);
   }
   /**
    * Make a request to a full URL (for pagination)
@@ -264,7 +265,7 @@ var HttpClient = class {
   /**
    * Execute the request with retry logic
    */
-  async executeRequest(url, method, body, skipAuth, retryCount = 0, isRetryAfter401 = false) {
+  async executeRequest(url, method, body, skipAuth, retryCount = 0, isRetryAfter401 = false, idempotent = true) {
     await this.rateLimiter.waitForSlot();
     const headers = {
       "Content-Type": "application/json",
@@ -280,12 +281,21 @@ var HttpClient = class {
       headers,
       body: body ? JSON.stringify(body) : void 0
     });
-    return this.handleResponse(response, url, method, body, skipAuth, retryCount, isRetryAfter401);
+    return this.handleResponse(
+      response,
+      url,
+      method,
+      body,
+      skipAuth,
+      retryCount,
+      isRetryAfter401,
+      idempotent
+    );
   }
   /**
    * Handle the response and errors
    */
-  async handleResponse(response, url, method, body, skipAuth, retryCount, isRetryAfter401) {
+  async handleResponse(response, url, method, body, skipAuth, retryCount, isRetryAfter401, idempotent = true) {
     if (response.ok) {
       if (response.status === 204) {
         return {};
@@ -326,7 +336,7 @@ var HttpClient = class {
           );
         }
         await this.authManager.refreshToken();
-        return this.executeRequest(url, method, body, skipAuth, retryCount, true);
+        return this.executeRequest(url, method, body, skipAuth, retryCount, true, idempotent);
       case 403:
         throw new NinjaOneForbiddenError("Access forbidden - insufficient permissions", responseBody);
       case 404:
@@ -337,7 +347,15 @@ var HttpClient = class {
           const delay = this.rateLimiter.parseRetryAfter(retryAfterHeader);
           this.rateLimiter.handleRateLimitError(retryCount);
           await this.sleep(delay);
-          return this.executeRequest(url, method, body, skipAuth, retryCount + 1, isRetryAfter401);
+          return this.executeRequest(
+            url,
+            method,
+            body,
+            skipAuth,
+            retryCount + 1,
+            isRetryAfter401,
+            idempotent
+          );
         }
         throw new NinjaOneRateLimitError(
           "Rate limit exceeded and max retries reached",
@@ -346,9 +364,9 @@ var HttpClient = class {
         );
       default:
         if (response.status >= 500) {
-          if (retryCount === 0) {
+          if (retryCount === 0 && idempotent) {
             await this.sleep(1e3);
-            return this.executeRequest(url, method, body, skipAuth, 1, isRetryAfter401);
+            return this.executeRequest(url, method, body, skipAuth, 1, isRetryAfter401, idempotent);
           }
           throw new NinjaOneServerError(
             `Server error: ${response.status} ${response.statusText}`,
@@ -569,6 +587,21 @@ var OrganizationsResource = class {
   async delete(id) {
     await this.httpClient.request(`/api/v2/organization/${id}`, {
       method: "DELETE"
+    });
+  }
+  /**
+   * Get organization custom fields
+   */
+  async getCustomFields(id) {
+    return this.httpClient.request(`/api/v2/organization/${id}/custom-fields`);
+  }
+  /**
+   * Update organization custom fields
+   */
+  async updateCustomFields(id, fields) {
+    await this.httpClient.request(`/api/v2/organization/${id}/custom-fields`, {
+      method: "PATCH",
+      body: fields
     });
   }
   /**
@@ -911,7 +944,7 @@ var TicketsResource = class {
     const boardId = params?.boardId;
     if (typeof boardId !== "number" || !Number.isFinite(boardId)) {
       throw new Error(
-        `boardId is required: board IDs are tenant-specific and there is no safe default (board 1 is not always the "All Tickets" board). Discover board IDs via listBoards(); if that endpoint returns 404 on your tenant, read the ID from the board link's URL in the NinjaOne web UI.`
+        'boardId is required: board IDs are tenant-specific and there is no safe default (board 1 is not always the "All Tickets" board). Discover board IDs via listBoards().'
       );
     }
     const body = {
@@ -1026,13 +1059,13 @@ var TicketsResource = class {
   /**
    * List available ticket boards.
    *
-   * Note: some tenants return 404 from this endpoint
-   * (GET /api/v2/ticketing/trigger/board), leaving no API path to discover
-   * board IDs — in that case, read the ID from the board link's URL in the
-   * NinjaOne web UI.
+   * NinjaOne Public API v2 documents this as GET /v2/ticketing/trigger/boards
+   * (`getBoards`). The singular `/trigger/board` path is only used by
+   * POST /v2/ticketing/trigger/board/{boardId}/run. Board IDs are
+   * tenant-specific; pass a returned `id` to `list()`.
    */
   async listBoards() {
-    return this.httpClient.request("/api/v2/ticketing/trigger/board");
+    return this.httpClient.request("/api/v2/ticketing/trigger/boards");
   }
   /**
    * List available ticket forms
@@ -1102,6 +1135,43 @@ var WebhooksResource = class {
   }
 };
 
+// src/resources/scripts.ts
+var ScriptsResource = class {
+  httpClient;
+  constructor(httpClient) {
+    this.httpClient = httpClient;
+  }
+  /**
+   * List scripts and built-in actions available to run on a device,
+   * plus the credential roles eligible as `runAs`. Requires only the
+   * "monitoring" scope.
+   */
+  async listOptions(deviceId, params) {
+    return this.httpClient.request(
+      `/api/v2/device/${deviceId}/scripting/options`,
+      { params: params?.lang ? { lang: params.lang } : void 0 }
+    );
+  }
+  /**
+   * Run a script or built-in action on a device. Requires "management"
+   * + "control" scopes. The API returns 204 with no body -- poll
+   * devices.getActivities(deviceId) for the run's result, there is no
+   * separate run-status endpoint.
+   *
+   * `idempotent: false` -- a 5xx here does not prove NinjaOne never
+   * queued the run; HttpClient's default retry-on-5xx would otherwise
+   * replay this POST and risk executing the script/action twice on a
+   * live customer device.
+   */
+  async run(deviceId, data) {
+    await this.httpClient.request(`/api/v2/device/${deviceId}/script/run`, {
+      method: "POST",
+      body: data,
+      idempotent: false
+    });
+  }
+};
+
 // src/client.ts
 var NinjaOneClient = class {
   config;
@@ -1118,6 +1188,8 @@ var NinjaOneClient = class {
   tickets;
   /** Webhook operations */
   webhooks;
+  /** Scripting operations -- run() requires the "control" OAuth scope */
+  scripts;
   constructor(config) {
     this.config = resolveConfig(config);
     this.authManager = new AuthManager(this.config);
@@ -1128,6 +1200,7 @@ var NinjaOneClient = class {
     this.alerts = new AlertsResource(this.httpClient);
     this.tickets = new TicketsResource(this.httpClient);
     this.webhooks = new WebhooksResource(this.httpClient);
+    this.scripts = new ScriptsResource(this.httpClient);
   }
   /**
    * Get the current configuration
